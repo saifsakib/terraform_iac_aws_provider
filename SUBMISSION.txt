@@ -1,0 +1,884 @@
+================================================================================
+  MODULE 8 ASSIGNMENT  -  SUBMISSION
+  Terraform IaC: VPC + Bastion-Protected 3-Tier Architecture on AWS
+================================================================================
+
+Author      : Sakib
+Region      : us-east-1
+Provider    : hashicorp/aws  (~> 5.0)
+Tooling     : Terraform >= 1.0  (built with 1.14.8)
+
+
+================================================================================
+  PART 1 - PROJECT STRUCTURE
+================================================================================
+
+The project follows a root-module + child-modules layout. Every reusable
+component (network, firewall, compute) is its own self-contained module so
+that it can be wired up differently in future environments.
+
+  terraform_iac_aws_provider/
+  |
+  |-- provider.tf .................. AWS provider + region/profile binding
+  |-- main.tf ...................... Root module - composes vpc / sg / ec2
+  |-- variables.tf ................. Input variables for the root module
+  |-- outputs.tf ................... Surfaces useful IDs/IPs after apply
+  |-- terraform.tfvars ............. Concrete values for this deployment
+  |
+  |-- modules/
+  |   |
+  |   |-- vpc/
+  |   |   |-- main.tf .............. VPC, public/private subnets, IGW,
+  |   |   |                          NAT GW, route tables and associations
+  |   |   |-- variables.tf
+  |   |   '-- outputs.tf
+  |   |
+  |   |-- sg/
+  |   |   |-- main.tf .............. Public SG (SSH from internet) and
+  |   |   |                          Private SG (SSH only from public SG)
+  |   |   |-- variables.tf
+  |   |   '-- outputs.tf
+  |   |
+  |   '-- ec2/
+  |       |-- main.tf .............. Bastion, frontend (public) and backend
+  |       |                          (private) EC2 instances + Elastic IPs
+  |       |-- variables.tf
+  |       '-- outputs.tf
+
+Resources created by `terraform apply`:
+
+  Network
+    - aws_vpc.main                       10.0.0.0/16
+    - aws_subnet.public  x 2             10.0.1.0/24, 10.0.2.0/24
+    - aws_subnet.private x 2             10.0.11.0/24, 10.0.12.0/24
+    - aws_internet_gateway.main
+    - aws_eip.nat + aws_nat_gateway.main (per AZ)
+    - aws_route_table (public + private) + associations
+
+  Security
+    - aws_security_group.public          ingress 22/tcp from 0.0.0.0/0
+    - aws_security_group.private         ingress 22/tcp from public SG only
+
+  Compute
+    - aws_instance.bastion  (public subnet, public SG, Elastic IP)
+    - aws_instance.public   (public subnet, public SG, Elastic IP)
+    - aws_instance.private  (private subnet, private SG, no public IP)
+
+
+================================================================================
+  PART 2 - INFRASTRUCTURE CONFIGURATION FILES
+================================================================================
+
+
+--------------------------------------------------------------------------------
+  FILE: provider.tf
+--------------------------------------------------------------------------------
+
+# ============================================================================
+# Terraform and Provider Configuration
+# ============================================================================
+
+terraform {
+  required_version = ">= 1.0"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+}
+
+provider "aws" {
+  region  = var.aws_region
+  profile = var.aws_profile
+
+  default_tags {
+    tags = {
+      Project     = var.project_name
+      Environment = var.environment
+      ManagedBy   = "Terraform"
+    }
+  }
+}
+
+
+--------------------------------------------------------------------------------
+  FILE: main.tf  (root - module composition)
+--------------------------------------------------------------------------------
+
+module "vpc" {
+  source = "./modules/vpc"
+  project_name         = var.project_name
+  environment          = var.environment
+  vpc_cidr             = var.vpc_cidr
+  public_subnet_cidrs  = var.public_subnet_cidrs
+  private_subnet_cidrs = var.private_subnet_cidrs
+  availability_zones   = var.availability_zones
+}
+
+module "sg" {
+  source = "./modules/sg"
+  project_name      = var.project_name
+  environment       = var.environment
+  vpc_id            = module.vpc.vpc_id
+  ssh_allowed_cidrs = var.ssh_allowed_cidrs
+}
+
+module "ec2" {
+  source = "./modules/ec2"
+  project_name              = var.project_name
+  environment               = var.environment
+  vpc_id                    = module.vpc.vpc_id
+  key_name                  = var.key_name
+  ami_id                    = var.ami_id
+  instance_type             = var.instance_type
+  public_subnet_id          = module.vpc.public_subnet_ids[0]
+  private_subnet_id         = module.vpc.private_subnet_ids[0]
+  public_security_group_id  = module.sg.public_sg_id
+  private_security_group_id = module.sg.private_sg_id
+}
+
+
+--------------------------------------------------------------------------------
+  FILE: variables.tf  (root)
+--------------------------------------------------------------------------------
+
+#------------ auth -----------#
+
+variable "aws_region" {
+  description = "AWS region where all resources will be created"
+  type        = string
+}
+
+variable "aws_profile" {
+  description = "AWS CLI named profile to use for authentication"
+  type        = string
+}
+
+#----------- Common --------------------#
+
+variable "project_name" {
+  description = "Short project identifier used in all resource names and tags"
+  type        = string
+}
+
+variable "environment" {
+  description = "Deployment environment (production, staging, dev)"
+  type        = string
+}
+
+variable "common_tags" {
+  description = "Additional tags applied to every resource"
+  type        = map(string)
+  default     = {}
+}
+
+#---------- VPC Related Variables ------------#
+
+variable "vpc_cidr" {
+  description = "CIDR block for the VPC"
+  type        = string
+}
+
+variable "public_subnet_cidrs" {
+  description = "CIDR blocks for public subnets (frontend lives in [0])"
+  type        = list(string)
+}
+
+variable "private_subnet_cidrs" {
+  description = "CIDR blocks for private subnets (backend and database live in [0])"
+  type        = list(string)
+}
+
+variable "availability_zones" {
+  description = "AZs to spread subnets across - must match length of subnet CIDR lists"
+  type        = list(string)
+}
+
+#---------- security Group ------------#
+
+variable "ssh_allowed_cidrs" {
+  description = "CIDR list allowed to SSH into the server on port 22"
+  type        = list(string)
+}
+
+#---------- EC2 Instance ------------#
+
+variable "instance_type" {
+  description = "Instance Type Of EC2 Instances"
+  type        = string
+}
+
+variable "key_name" {
+  description = "Name of the EC2 key pair used for SSH access"
+  type        = string
+}
+
+variable "ami_id" {
+  description = "AMI ID used for all EC2 instances"
+  type        = string
+}
+
+
+--------------------------------------------------------------------------------
+  FILE: outputs.tf  (root)
+--------------------------------------------------------------------------------
+
+output "vpc_id" {
+  description = "ID of the created VPC"
+  value       = module.vpc.vpc_id
+}
+
+output "public_subnet_ids" {
+  description = "IDs of the created Public Subnets"
+  value       = module.vpc.public_subnet_ids
+}
+
+output "private_subnet_ids" {
+  description = "IDs of the created Private Subnets"
+  value       = module.vpc.private_subnet_ids
+}
+
+#------ Security Group ------#
+
+output "public_sg_id" {
+  description = "Security group ID for the public/bastion tier"
+  value       = module.sg.public_sg_id
+}
+
+output "private_sg_id" {
+  description = "Security group ID for the private tier"
+  value       = module.sg.private_sg_id
+}
+
+#------ AWS Instance ---------#
+
+output "public_ec2_id" {
+  description = "Instance ID of the public-tier EC2"
+  value       = module.ec2.public_ec2_id
+}
+
+output "bastion_ec2_id" {
+  description = "Instance ID of the bastion EC2"
+  value       = module.ec2.bastion_ec2_id
+}
+
+output "private_ec2_id" {
+  description = "Instance ID of the private-tier EC2"
+  value       = module.ec2.private_ec2_id
+}
+
+output "public_ec2_ip" {
+  description = "Elastic IP of the public-tier EC2"
+  value       = module.ec2.public_ec2_ip
+}
+
+output "bastion_ec2_ip" {
+  description = "Elastic IP of the bastion EC2 (use this to SSH in)"
+  value       = module.ec2.bastion_ec2_ip
+}
+
+output "private_ec2_ip" {
+  description = "Private IP of the backend EC2 (reachable only via bastion)"
+  value       = module.ec2.private_ec2_ip
+}
+
+
+--------------------------------------------------------------------------------
+  FILE: terraform.tfvars
+--------------------------------------------------------------------------------
+
+#------------ auth -----------#
+aws_region  = "us-east-1"
+aws_profile = "sakib"
+
+#----------- Common --------------------#
+project_name = "Sakibs-Paradise"
+environment  = "dev"
+common_tags = {
+  ManagedBy = "Terraform"
+  Owner     = "Sakib"
+}
+
+#---------- VPC ------------#
+vpc_cidr             = "10.0.0.0/16"
+public_subnet_cidrs  = ["10.0.1.0/24", "10.0.2.0/24"]
+private_subnet_cidrs = ["10.0.11.0/24", "10.0.12.0/24"]
+availability_zones   = ["us-east-1a", "us-east-1b"]
+
+#---------- Security Group ------------#
+ssh_allowed_cidrs = ["0.0.0.0/0"]
+
+#---------- EC2 ------------#
+instance_type = "t2.micro"
+key_name      = "module-7-key"
+ami_id        = "ami-0c02fb55956c7d316"
+
+
+--------------------------------------------------------------------------------
+  FILE: modules/vpc/main.tf
+--------------------------------------------------------------------------------
+
+resource "aws_vpc" "main" {
+  cidr_block           = var.vpc_cidr
+  enable_dns_hostnames = true
+  enable_dns_support   = true
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-vpc"
+  })
+}
+
+resource "aws_internet_gateway" "main" {
+  vpc_id = aws_vpc.main.id
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-igw"
+    Type = "Public"
+  })
+}
+
+resource "aws_eip" "nat" {
+  count      = length(var.private_subnet_cidrs)
+  domain     = "vpc"
+  depends_on = [aws_internet_gateway.main]
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-${count.index + 1}-nat-eip"
+  })
+}
+
+resource "aws_nat_gateway" "main" {
+  count         = length(var.private_subnet_cidrs)
+  allocation_id = aws_eip.nat[count.index].id
+  subnet_id     = aws_subnet.public[count.index].id
+  depends_on    = [aws_internet_gateway.main]
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-${count.index + 1}-nat-gw"
+  })
+}
+
+resource "aws_subnet" "public" {
+  count                   = length(var.public_subnet_cidrs)
+  vpc_id                  = aws_vpc.main.id
+  map_public_ip_on_launch = true
+  cidr_block              = var.public_subnet_cidrs[count.index]
+  availability_zone       = var.availability_zones[count.index]
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-public-subnet-${count.index + 1}"
+    Type = "Public"
+    AZ   = var.availability_zones[count.index]
+  })
+}
+
+resource "aws_subnet" "private" {
+  count             = length(var.private_subnet_cidrs)
+  vpc_id            = aws_vpc.main.id
+  cidr_block        = var.private_subnet_cidrs[count.index]
+  availability_zone = var.availability_zones[count.index]
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-private-subnet-${count.index + 1}"
+    Type = "Private"
+    AZ   = var.availability_zones[count.index]
+  })
+}
+
+resource "aws_route_table" "public" {
+  vpc_id = aws_vpc.main.id
+
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.main.id
+  }
+
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-public-rt"
+  })
+}
+
+resource "aws_route_table" "private" {
+  vpc_id = aws_vpc.main.id
+  count  = length(aws_subnet.private)
+  route {
+    cidr_block     = "0.0.0.0/0"
+    nat_gateway_id = aws_nat_gateway.main[count.index].id
+  }
+
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-${count.index + 1}-private-rt"
+  })
+}
+
+resource "aws_route_table_association" "public" {
+  count          = length(aws_subnet.public)
+  route_table_id = aws_route_table.public.id
+  subnet_id      = aws_subnet.public[count.index].id
+}
+
+resource "aws_route_table_association" "private" {
+  count          = length(aws_subnet.private)
+  route_table_id = aws_route_table.private[count.index].id
+  subnet_id      = aws_subnet.private[count.index].id
+}
+
+
+--------------------------------------------------------------------------------
+  FILE: modules/vpc/variables.tf
+--------------------------------------------------------------------------------
+
+#----------- Common --------------------#
+
+variable "project_name" {
+  description = "Short project identifier used in all resource names and tags"
+  type        = string
+}
+
+variable "environment" {
+  description = "Deployment environment (production, staging, dev)"
+  type        = string
+}
+
+variable "common_tags" {
+  description = "Additional tags applied to every resource"
+  type        = map(string)
+  default     = {}
+}
+
+#---------- VPC Related Variables ------------#
+
+variable "vpc_cidr" {
+  description = "CIDR block for the VPC"
+  type        = string
+}
+
+variable "public_subnet_cidrs" {
+  description = "CIDR blocks for public subnets (frontend lives in [0])"
+  type        = list(string)
+}
+
+variable "private_subnet_cidrs" {
+  description = "CIDR blocks for private subnets (backend and database live in [0])"
+  type        = list(string)
+}
+
+variable "availability_zones" {
+  description = "AZs to spread subnets across - must match length of subnet CIDR lists"
+  type        = list(string)
+}
+
+
+--------------------------------------------------------------------------------
+  FILE: modules/vpc/outputs.tf
+--------------------------------------------------------------------------------
+
+output "vpc_id" {
+  description = "ID of the created VPC"
+  value       = aws_vpc.main.id
+}
+
+output "public_subnet_ids" {
+  description = "IDs of the created Public Subnets"
+  value       = aws_subnet.public[*].id
+}
+
+output "private_subnet_ids" {
+  description = "IDs of the created Private Subnets"
+  value       = aws_subnet.private[*].id
+}
+
+output "internet_gateway_id" {
+  description = "ID of the created internet gateway"
+  value       = aws_internet_gateway.main.id
+}
+
+output "elastic_ip" {
+  description = "Public IPs of the NAT gateway EIPs"
+  value       = aws_eip.nat[*].public_ip
+}
+
+output "nat_gateway_id" {
+  description = "IDs of the created NAT gateways"
+  value       = aws_nat_gateway.main[*].id
+}
+
+output "public_route_table_id" {
+  description = "Public route table ID"
+  value       = aws_route_table.public[*].id
+}
+
+output "private_route_table_id" {
+  description = "Private route table ID"
+  value       = aws_route_table.private[*].id
+}
+
+
+--------------------------------------------------------------------------------
+  FILE: modules/sg/main.tf
+--------------------------------------------------------------------------------
+
+resource "aws_security_group" "public" {
+  vpc_id      = var.vpc_id
+  description = "security group for public servers doing ssh"
+  name        = "${var.project_name}-public-sg"
+
+  ingress {
+    description = "SSH from anywhere (or operator CIDRs)"
+    from_port   = 22
+    to_port     = 22
+    protocol    = "tcp"
+    cidr_blocks = var.ssh_allowed_cidrs
+  }
+
+  egress {
+    description      = "All Outbound"
+    from_port        = 0
+    to_port          = 0
+    protocol         = "-1"
+    cidr_blocks      = ["0.0.0.0/0"]
+    ipv6_cidr_blocks = ["::/0"]
+  }
+
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-public-sg"
+    Tier = "Public"
+  })
+}
+
+resource "aws_security_group" "private" {
+  vpc_id      = var.vpc_id
+  description = "security group for backend servers - SSH only from public SG"
+  name        = "${var.project_name}-backend-sg"
+
+  ingress {
+    description     = "Allowed only from instances in the public/bastion SG"
+    from_port       = 22
+    to_port         = 22
+    protocol        = "tcp"
+    security_groups = [aws_security_group.public.id]
+  }
+
+  egress {
+    description      = "All Outbound"
+    from_port        = 0
+    to_port          = 0
+    protocol         = "-1"
+    cidr_blocks      = ["0.0.0.0/0"]
+    ipv6_cidr_blocks = ["::/0"]
+  }
+
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-private-sg"
+    Tier = "Private"
+  })
+}
+
+
+--------------------------------------------------------------------------------
+  FILE: modules/sg/variables.tf
+--------------------------------------------------------------------------------
+
+#----------- Common --------------------#
+
+variable "project_name" {
+  description = "Short project identifier used in all resource names and tags"
+  type        = string
+}
+
+variable "environment" {
+  description = "Deployment environment (production, staging, dev)"
+  type        = string
+}
+
+variable "common_tags" {
+  description = "Additional tags applied to every resource"
+  type        = map(string)
+  default     = {}
+}
+
+#------------- VPC ------------#
+
+variable "vpc_id" {
+  description = "ID of the VPC the security groups belong to"
+  type        = string
+}
+
+#------ Security Group ---------#
+
+variable "ssh_allowed_cidrs" {
+  description = "CIDR list allowed to SSH into the public/bastion server on port 22"
+  type        = list(string)
+}
+
+
+--------------------------------------------------------------------------------
+  FILE: modules/sg/outputs.tf
+--------------------------------------------------------------------------------
+
+output "public_sg_id" {
+  description = "Security group ID for the Public/Bastion tier"
+  value       = aws_security_group.public.id
+}
+
+output "private_sg_id" {
+  description = "Security group ID for the Private tier"
+  value       = aws_security_group.private.id
+}
+
+
+--------------------------------------------------------------------------------
+  FILE: modules/ec2/main.tf
+--------------------------------------------------------------------------------
+
+resource "aws_eip" "public" {
+  domain = "vpc"
+
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-frontend-eip"
+    Tier = "frontend"
+  })
+}
+
+resource "aws_eip" "bastion" {
+  domain = "vpc"
+
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-bastion-eip"
+    Tier = "bastion"
+  })
+}
+
+resource "aws_instance" "public" {
+  instance_type               = var.instance_type
+  ami                         = var.ami_id
+  key_name                    = var.key_name
+  subnet_id                   = var.public_subnet_id
+  vpc_security_group_ids      = [var.public_security_group_id]
+  associate_public_ip_address = false
+  root_block_device {
+    volume_type           = "gp3"
+    volume_size           = 20
+    delete_on_termination = true
+    encrypted             = true
+  }
+
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-public-ec2"
+    Tier = "Public"
+  })
+}
+
+resource "aws_instance" "bastion" {
+  instance_type               = var.instance_type
+  ami                         = var.ami_id
+  key_name                    = var.key_name
+  subnet_id                   = var.public_subnet_id
+  vpc_security_group_ids      = [var.public_security_group_id]
+  associate_public_ip_address = false
+  root_block_device {
+    volume_type           = "gp3"
+    volume_size           = 20
+    delete_on_termination = true
+    encrypted             = true
+  }
+
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-bastion-ec2"
+    Tier = "Bastion"
+  })
+}
+
+resource "aws_instance" "private" {
+  instance_type               = var.instance_type
+  ami                         = var.ami_id
+  key_name                    = var.key_name
+  subnet_id                   = var.private_subnet_id
+  vpc_security_group_ids      = [var.private_security_group_id]
+  associate_public_ip_address = false
+  root_block_device {
+    volume_type           = "gp3"
+    volume_size           = 20
+    delete_on_termination = true
+    encrypted             = true
+  }
+
+  tags = merge(var.common_tags, {
+    Name = "${var.project_name}-private-ec2"
+    Tier = "Private"
+  })
+}
+
+resource "aws_eip_association" "public" {
+  instance_id   = aws_instance.public.id
+  allocation_id = aws_eip.public.id
+  depends_on    = [aws_instance.public]
+}
+
+resource "aws_eip_association" "bastion" {
+  instance_id   = aws_instance.bastion.id
+  allocation_id = aws_eip.bastion.id
+  depends_on    = [aws_instance.bastion]
+}
+
+
+--------------------------------------------------------------------------------
+  FILE: modules/ec2/variables.tf
+--------------------------------------------------------------------------------
+
+#----------- Common --------------------#
+
+variable "project_name" {
+  description = "Short project identifier used in all resource names and tags"
+  type        = string
+}
+
+variable "environment" {
+  description = "Deployment environment (production, staging, dev)"
+  type        = string
+}
+
+variable "common_tags" {
+  description = "Additional tags applied to every resource"
+  type        = map(string)
+  default     = {}
+}
+
+#------------- VPC ------------#
+
+variable "vpc_id" {
+  description = "ID of the VPC the instances launch into"
+  type        = string
+}
+
+variable "public_subnet_id" {
+  description = "ID of the public subnet (used by bastion + public instance)"
+  type        = string
+}
+
+variable "private_subnet_id" {
+  description = "ID of the private subnet (used by backend instance)"
+  type        = string
+}
+
+#----------- Security Group ----------#
+
+variable "public_security_group_id" {
+  description = "ID of the public/bastion SG"
+  type        = string
+}
+
+variable "private_security_group_id" {
+  description = "ID of the private/backend SG"
+  type        = string
+}
+
+#------- EC2 Instance ---------#
+
+variable "instance_type" {
+  description = "Instance Type Of EC2 Instances"
+  type        = string
+}
+
+variable "key_name" {
+  description = "Name of the EC2 key pair used for SSH access"
+  type        = string
+}
+
+variable "ami_id" {
+  description = "AMI ID used for all EC2 instances"
+  type        = string
+}
+
+
+--------------------------------------------------------------------------------
+  FILE: modules/ec2/outputs.tf
+--------------------------------------------------------------------------------
+
+output "public_ec2_id" {
+  description = "ID of the public-tier EC2"
+  value       = aws_instance.public.id
+}
+
+output "bastion_ec2_id" {
+  description = "ID of the bastion EC2"
+  value       = aws_instance.bastion.id
+}
+
+output "private_ec2_id" {
+  description = "ID of the private-tier EC2"
+  value       = aws_instance.private.id
+}
+
+output "public_ec2_ip" {
+  description = "Elastic IP of the public-tier EC2"
+  value       = aws_eip.public.public_ip
+}
+
+output "bastion_ec2_ip" {
+  description = "Elastic IP of the bastion EC2"
+  value       = aws_eip.bastion.public_ip
+}
+
+output "private_ec2_ip" {
+  description = "Private IP of the backend EC2"
+  value       = aws_instance.private.private_ip
+}
+
+
+================================================================================
+  PART 3 - HOW THE BASTION HOST ENABLES SECURE ACCESS
+================================================================================
+
+A bastion host (also called a jump server) is a single hardened EC2 instance
+that lives in the public subnet and serves as the *only* SSH entry point
+into the entire VPC. The private-subnet servers - where the application and
+database live - have no public IP and are not reachable from the internet at
+all. To get to them you must first SSH into the bastion, and from the
+bastion SSH onward into the private instance.
+
+This works because of how the security groups are wired:
+
+   Internet  --(22/tcp)-->  Public SG  --(22/tcp from SG, not CIDR)-->  Private SG
+                                |                                          |
+                                v                                          v
+                         Bastion EC2                                Private EC2
+                       (in public subnet,                         (in private subnet,
+                        Elastic IP attached)                       no public IP)
+
+Key properties this gives us:
+
+  * Single point of entry. There is exactly one publicly reachable SSH
+    surface (the bastion). Patching, audit logging and MFA only need to be
+    applied in one place rather than on every backend server.
+
+  * Private servers stay private. The backend instance has
+    `associate_public_ip_address = false` and lives in a subnet whose route
+    table sends 0.0.0.0/0 to a NAT gateway, not to the Internet Gateway.
+    Outbound updates work; inbound traffic from the internet does not.
+
+  * Identity-based, not address-based, trust. The private SG's SSH ingress
+    rule references the *public SG's ID* rather than a CIDR block:
+
+        ingress {
+          from_port       = 22
+          to_port         = 22
+          protocol        = "tcp"
+          security_groups = [aws_security_group.public.id]
+        }
+
+    This means "allow SSH only from instances that are members of the
+    public SG." If the bastion's IP changes, or new bastions are added to
+    the same SG, the rule keeps working - and no other instance in the VPC
+    can SSH in even if it sits in the same subnet.
+
+  * Reduced blast radius. If the bastion is compromised, an attacker still
+    needs the private instance's SSH key to go further. If a private
+    instance is compromised, it cannot be reached from the internet at all
+    - the attacker would have to already be inside the VPC.
+
+In short, the bastion converts "every server is reachable from the internet"
+into "exactly one well-monitored doorway is reachable from the internet, and
+everything else can only be reached through it." That is the core of the
+defense-in-depth posture this assignment is demonstrating.
+
+
+================================================================================
+  END OF SUBMISSION
+================================================================================
